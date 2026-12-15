@@ -57,6 +57,12 @@ AUDIO_PROMPT = (
     "exactly: Sorry, I did not catch that."
 )
 
+WAKE_PROMPT = (
+    "Listen to this recording. Did the speaker say the wake word 'Cubi' "
+    "(it may sound like 'Cubee', 'Cuby', 'Kubi' or 'Cobi')? "
+    "Answer with ONLY ONE WORD, either YES or NO, and nothing else."
+)
+
 
 def wav_info(audio_bytes):
     """Read basic details from WAV bytes. Returns a dict or None if not valid WAV."""
@@ -174,6 +180,38 @@ def voice():
                 "audio": info,
             }
         )
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"status": "error", "message": str(exc)}), 500
+
+
+@app.route("/wake", methods=["POST"])
+def wake():
+    """Listen to a short clip and answer YES if the wake word 'Cubi' was spoken.
+
+    Same upload format as /voice (multipart/form-data, field 'audio').
+    Returns: {"status": "ok", "wake": true/false}
+    """
+    if client is None:
+        return jsonify({"status": "error", "message": gemini_error}), 500
+
+    if "audio" not in request.files:
+        return jsonify({"status": "error", "message": "No audio field."}), 400
+
+    audio_bytes = request.files["audio"].read()
+    if not audio_bytes:
+        return jsonify({"status": "error", "message": "Empty audio."}), 400
+
+    info = wav_info(audio_bytes)
+    if info is None or info["duration_s"] < 0.2:
+        return jsonify({"status": "error", "message": "Invalid or too-short WAV."}), 400
+
+    try:
+        audio_part = types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav")
+        text, model = ask_gemini([audio_part, WAKE_PROMPT])
+        text = (text or "").strip().upper()
+        heard = text.startswith("YES") or text == "Y"
+        print(f"[wake] model={model} raw={text!r} -> {heard}")
+        return jsonify({"status": "ok", "wake": heard, "raw": text, "model_used": model})
     except Exception as exc:  # noqa: BLE001
         return jsonify({"status": "error", "message": str(exc)}), 500
 

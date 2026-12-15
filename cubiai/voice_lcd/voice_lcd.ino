@@ -63,10 +63,21 @@ const uint8_t LCD_ADDR = 0x27;
 // ================= AUDIO SETTINGS =================
 
 const uint32_t SAMPLE_RATE = 16000;
-const int RECORD_SECONDS = 5;
 
-const uint32_t DATA_BYTES =
-    SAMPLE_RATE * RECORD_SECONDS * 2;
+// Full question recording (after wake word or button press)
+const int RECORD_SECONDS = 5;
+const uint32_t DATA_BYTES = SAMPLE_RATE * RECORD_SECONDS * 2;
+
+// Wake-word listening: continuously watch mic loudness; when speech is
+// heard, record this short clip and ask the backend if it was "Cubi".
+const int WAKE_RECORD_SECONDS = 2;
+const uint32_t WAKE_BYTES = SAMPLE_RATE * WAKE_RECORD_SECONDS * 2;
+
+// Loudness threshold (on the >>19 scale). Quiet room ~50-100, voice ~1000+.
+// The wake watcher fires when a chunk's peak exceeds WAKE_LEVEL.
+const long WAKE_LEVEL = 700;
+// Don't re-trigger within this time after a check (saves API calls).
+const unsigned long WAKE_COOLDOWN_MS = 4000;
 
 // ================= GLOBAL VARIABLES =================
 
@@ -74,6 +85,10 @@ I2SClass i2s;
 LiquidCrystal_I2C lcd(LCD_ADDR, 16, 2);
 
 bool microphoneReady = false;
+
+// When true, the button still works but the wake-word watcher is paused
+// (used while a question is being recorded/answered).
+bool wakePaused = false;
 
 // ================= ERROR CODES =================
 
@@ -321,9 +336,13 @@ bool writeAll(
 
 // ================= READ MICROPHONE =================
 
+// Reads one chunk of INMP441 samples, converts to 16-bit mono PCM.
+// Returns number of PCM bytes written to pcmOut, and sets peakOut to
+// the loudest sample in this chunk (used by wake detection).
 size_t readMicChunk(
     uint8_t *pcmOut,
-    size_t maxSamples
+    size_t maxSamples,
+    long *peakOut = nullptr
 ) {
   static int32_t raw[1024];
 
@@ -359,6 +378,11 @@ size_t readMicChunk(
 
     pcmOut[i * 2 + 1] =
         (uint8_t)((unsignedSample >> 8) & 0xFF);
+
+    if (peakOut) {
+      long a = sample < 0 ? -(long)sample : (long)sample;
+      if (a > *peakOut) *peakOut = a;
+    }
   }
 
   return gotSamples * 2;
@@ -494,7 +518,19 @@ String readHttpLine(WiFiClient &client, unsigned long timeoutMs) {
 
 // ================= SEND AUDIO TO BACKEND =================
 
-bool streamVoiceToServer(String &answerOut) {
+// Records `totalAudioBytes` of audio, streams it as a WAV multipart POST to
+// `endpoint` (e.g. "/voice" or "/wake"), and fills bodyOut with the JSON
+// response. Returns true on HTTP 200.
+//
+// If requireVoice is true, the recording is aborted (returning false with
+// lastError = ERR_NO_VOICE) when it is too quiet (nobody spoke).
+bool uploadAudio(
+    const char *endpoint,
+    uint32_t totalAudioBytes,
+    int recordSeconds,
+    bool requireVoice,
+    String &bodyOut
+) {
   lastError = ERR_NONE;
 
   if (!microphoneReady) {
@@ -541,10 +577,10 @@ bool streamVoiceToServer(String &answerOut) {
       String("\r\n--") + boundary + "--\r\n";
 
   uint32_t bodyLength =
-      44 + DATA_BYTES + head.length() + tail.length();
+      44 + totalAudioBytes + head.length() + tail.length();
 
   // HTTP request
-  wifiClient.print("POST /voice HTTP/1.1\r\n");
+  wifiClient.print(String("POST ") + endpoint + " HTTP/1.1\r\n");
 
   wifiClient.print(
     String("Host: ") +
@@ -568,7 +604,7 @@ bool streamVoiceToServer(String &answerOut) {
 
   // WAV header
   uint8_t wavHeader[44];
-  writeWavHeader(wavHeader, DATA_BYTES);
+  writeWavHeader(wavHeader, totalAudioBytes);
 
   if (!writeAll(wifiClient, wavHeader, 44)) {
     Serial.println("Failed to send WAV header!");
@@ -579,12 +615,11 @@ bool streamVoiceToServer(String &answerOut) {
 
   // Record audio
   setLeds(false, true, false);
-  lcdShow("Listening...", "Speak now");
 
   Serial.println();
   Serial.printf(
     "Recording for %d seconds. SPEAK NOW!\n",
-    RECORD_SECONDS
+    recordSeconds
   );
 
   uint8_t pcmBuffer[2048];
@@ -594,12 +629,12 @@ bool streamVoiceToServer(String &answerOut) {
 
   unsigned long recordingStart = millis();
 
-  while (sentBytes < DATA_BYTES) {
+  while (sentBytes < totalAudioBytes) {
     size_t wantedSamples = 1024;
 
-    if (sentBytes + wantedSamples * 2 > DATA_BYTES) {
+    if (sentBytes + wantedSamples * 2 > totalAudioBytes) {
       wantedSamples =
-          (DATA_BYTES - sentBytes) / 2;
+          (totalAudioBytes - sentBytes) / 2;
     }
 
     size_t pcmBytes = readMicChunk(
@@ -659,17 +694,16 @@ bool streamVoiceToServer(String &answerOut) {
     peak
   );
 
-  // Silence detection. With the >>19 gain: quiet room is ~50-100,
-  // a normal voice is ~1000-4000. 400 catches "nobody spoke" while
-  // still letting a quiet voice through.
-  const long SILENCE_THRESHOLD = 400;
+  if (requireVoice) {
+    const long SILENCE_THRESHOLD = 400;
 
-  if (peak < SILENCE_THRESHOLD) {
-    Serial.println("Recording too quiet!");
+    if (peak < SILENCE_THRESHOLD) {
+      Serial.println("Recording too quiet!");
 
-    wifiClient.stop();
-    lastError = ERR_NO_VOICE;
-    return false;
+      wifiClient.stop();
+      lastError = ERR_NO_VOICE;
+      return false;
+    }
   }
 
   // Finish multipart request
@@ -789,7 +823,19 @@ bool streamVoiceToServer(String &answerOut) {
     return false;
   }
 
-  // Extract AI response
+  bodyOut = body;
+  return true;
+}
+
+// Records 5 s and asks Gemini for an answer (the original button flow).
+bool streamVoiceToServer(String &answerOut) {
+  lcdShow("Listening...", "Speak now");
+
+  String body;
+  if (!uploadAudio("/voice", DATA_BYTES, RECORD_SECONDS, true, body)) {
+    return false;
+  }
+
   String answer = extractResponse(body);
 
   if (answer.length() == 0) {
@@ -804,8 +850,73 @@ bool streamVoiceToServer(String &answerOut) {
   Serial.println("=================================");
 
   answerOut = answer;
-
   return true;
+}
+
+// ================= WAKE WORD =================
+
+// Extracts the JSON boolean value of a key, e.g. "wake":true -> true.
+bool extractJsonBool(const String &json, const char *key) {
+  String needle = String("\"") + key + "\"";
+  int k = json.indexOf(needle);
+  if (k < 0) return false;
+  int colon = json.indexOf(':', k);
+  if (colon < 0) return false;
+
+  int t = json.indexOf("true", colon);
+  int f = json.indexOf("false", colon);
+  if (t < 0 && f < 0) return false;
+  if (t >= 0 && (f < 0 || t < f)) return true;
+  return false;
+}
+
+// Records a short clip and asks the backend whether the wake word was spoken.
+bool detectWake() {
+  Serial.println("[wake] Sound detected -> checking wake word...");
+
+  String body;
+  if (!uploadAudio("/wake", WAKE_BYTES, WAKE_RECORD_SECONDS, false, body)) {
+    return false;
+  }
+
+  bool heard = extractJsonBool(body, "wake");
+  Serial.printf("[wake] result: %s\n", heard ? "YES" : "no");
+  return heard;
+}
+
+// Watches the microphone for speech while idle (non-blocking, called from loop).
+// When loudness passes WAKE_LEVEL, records a short clip and checks for "Cubi".
+// Returns true if the wake word was detected (caller should then run the
+// normal question flow).
+bool checkWakeWord() {
+  static unsigned long lastWakeAttempt = 0;
+  static unsigned long lastSoundCheck = 0;
+
+  if (wakePaused) return false;
+
+  unsigned long now = millis();
+  if (now - lastSoundCheck < 50) return false;
+  lastSoundCheck = now;
+
+  // Peek at a small chunk of mic samples to see if there is a loud sound.
+  // We cannot "unread" samples, so grab 512 samples; if it's quiet we accept
+  // losing them (50 ms of audio) and continue listening.
+  static uint8_t peekBuf[1024];
+  long peak = 0;
+  size_t n = readMicChunk(peekBuf, 512, &peak);
+  if (n == 0) return false;
+
+  if (peak < WAKE_LEVEL) return false;  // quiet, keep listening
+
+  // Cooldown so we don't fire on every syllable
+  if (now - lastWakeAttempt < WAKE_COOLDOWN_MS) return false;
+  lastWakeAttempt = now;
+
+  wakePaused = true;  // pause watcher while we check
+  bool woke = detectWake();
+  wakePaused = false;
+
+  return woke;
 }
 
 // ================= SETUP =================
@@ -853,13 +964,11 @@ void setup() {
 
   setLeds(false, false, false);
 
-  lcdShow("CubiAI ready", "Press button");
+  lcdShow("CubiAI ready", "Say Cubi!");
 
   Serial.println();
   Serial.println("CubiAI is ready!");
-  Serial.println(
-    "Press the button to record a 5-second voice command."
-  );
+  Serial.println("Say 'Cubi' (wake word) OR press the button.");
 }
 
 // ================= ERROR MESSAGES =================
@@ -915,13 +1024,21 @@ void checkWiFi() {
 
   if (connectWiFi()) {
     setLeds(false, false, false);
-    lcdShow("CubiAI ready", "Press button");
+    lcdShow("CubiAI ready", "Say Cubi!");
   } else {
     lcdShow("Wi-Fi failed", "Retrying...");
   }
 }
 
 // ================= MAIN LOOP =================
+
+// After a question is answered (by button or wake word), show the idle screen.
+void showIdle() {
+  setLeds(false, false, false);
+  lcdShow("CubiAI ready", "Say Cubi!");
+  Serial.println();
+  Serial.println("Ready. Say 'Cubi' or press the button again.");
+}
 
 void loop() {
   if (!microphoneReady) {
@@ -931,6 +1048,7 @@ void loop() {
 
   checkWiFi();
 
+  // ----- Path 1: button (unchanged) -----
   if (digitalRead(PIN_BUTTON) == LOW) {
     delay(50);
 
@@ -966,11 +1084,43 @@ void loop() {
         delay(20);
       }
 
-      lcdShow("CubiAI ready", "Press button");
-
-      Serial.println();
-      Serial.println("Ready. Press the button again.");
+      showIdle();
     }
+
+    delay(20);
+    return;
+  }
+
+  // ----- Path 2: wake word "Cubi" -----
+  // The mic is watched continuously. When someone speaks a short clip goes
+  // to the backend; if Gemini hears "Cubi", we run the normal question flow.
+  if (checkWakeWord()) {
+    Serial.println();
+    Serial.println("Wake word 'Cubi' heard!");
+
+    setLeds(false, false, true);
+    lcdShow("Cubi? Yes!", "Ask a question");
+    delay(600);
+
+    String answer;
+
+    if (streamVoiceToServer(answer)) {
+      setLeds(false, false, true);
+
+      displayAnswer(answer);
+
+      setLeds(false, true, false);
+      lcdShow("Response shown", "Say Cubi again");
+
+    } else {
+      setLeds(true, false, false);
+
+      showError();
+
+      delay(2000);
+    }
+
+    showIdle();
   }
 
   delay(20);

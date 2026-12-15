@@ -4,7 +4,7 @@ CubiAI is a voice assistant built from an ESP32, an INMP441 microphone, a 16×2 
 and a Python (Flask) backend powered by Google's Gemini AI.
 
 ```
-button -> ESP32 records 5 s (INMP441, 16 kHz) -> Wi-Fi -> Flask /voice
+button OR say "Cubi" -> ESP32 records 5 s (INMP441, 16 kHz) -> Wi-Fi -> Flask /voice
        -> Gemini understands the speech and answers -> ESP32 -> LCD shows the answer
 ```
 
@@ -106,8 +106,25 @@ GEMINI_MODEL=gemini-3.1-flash-lite
    Invoke-RestMethod http://127.0.0.1:5000/health
    ```
 
-4. Power the ESP32, wait for `CubiAI ready / Press button` on the LCD,
-   press the button and speak a question clearly.
+4. Power the ESP32, wait for `CubiAI ready / Say Cubi!` on the LCD.
+5. **Ask a question** either way:
+   - press the button and speak, **or**
+   - say **"Cubi"** clearly; when the LCD shows `Cubi? Yes! / Ask a question`,
+     say your question within the next few seconds.
+
+### About the wake word
+
+The ESP32 cannot recognise speech by itself, so the wake word is checked on the
+the backend. While idle, the sketch watches the microphone loudness; when it
+hears speech it records a **2-second** clip and sends it to `/wake`. Gemini
+answers YES/NO for "Cubi". If YES, the normal 5-second question recording starts.
+
+- There is a **4-second cooldown** between wake checks to save API calls.
+- Tune `WAKE_LEVEL` in the sketch if the watcher triggers on background noise
+  (raise it) or misses your voice (lower it).
+- The **button always works**, regardless of the wake word.
+- The wake feature uses one small Gemini call per detected sound; if you want to
+  save free-tier quota, use the button instead.
 
 ## 6. Backend API
 
@@ -116,6 +133,7 @@ GEMINI_MODEL=gemini-3.1-flash-lite
 | `/health`      | GET                                                         | Is the backend alive? Shows the model and whether the key is configured |
 | `/test-gemini` | GET                                                         | Ask Gemini a fixed question to test the API key                         |
 | `/voice`       | POST (multipart/form-data, field `audio`, file `audio.wav`) | Receive a WAV recording, answer with Gemini                             |
+| `/wake`        | POST (same format as `/voice`)                              | Short clip; returns `{"wake": true}` if the word "Cubi" was spoken      |
 
 `/voice` returns:
 
