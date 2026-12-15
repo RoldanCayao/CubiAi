@@ -64,17 +64,25 @@ const uint8_t LCD_ADDR = 0x27;
 
 const uint32_t SAMPLE_RATE = 16000;
 
-// Full question recording (after wake word or button press)
-const int RECORD_SECONDS = 5;
-const uint32_t DATA_BYTES = SAMPLE_RATE * RECORD_SECONDS * 2;
+// There is no fixed recording time any more. The ESP32 records while you
+// speak and stops when you stop:
+//   - recording ends after SILENCE_MS of quiet (default 1.2 s), OR
+//   - immediately if you press the button again, OR
+//   - at MAX_*_SECONDS as a safety limit (the WAV is padded with silence
+//     up to this length so the HTTP Content-Length is known in advance).
+const int MAX_QUESTION_SECONDS = 15;
+const uint32_t DATA_BYTES = SAMPLE_RATE * MAX_QUESTION_SECONDS * 2;
+
+const int MAX_WAKE_SECONDS = 4;
+const uint32_t WAKE_BYTES = SAMPLE_RATE * MAX_WAKE_SECONDS * 2;
+
+// A chunk is "quiet" when its loudest sample is below this (>>19 scale:
+// quiet room ~50-100, normal voice ~1000-4000).
+const long VOICE_LEVEL = 400;
+const unsigned long SILENCE_MS = 1200;
 
 // Wake-word listening: continuously watch mic loudness; when speech is
-// heard, record this short clip and ask the backend if it was "Cubi".
-const int WAKE_RECORD_SECONDS = 2;
-const uint32_t WAKE_BYTES = SAMPLE_RATE * WAKE_RECORD_SECONDS * 2;
-
-// Loudness threshold (on the >>19 scale). Quiet room ~50-100, voice ~1000+.
-// The wake watcher fires when a chunk's peak exceeds WAKE_LEVEL.
+// heard, record a clip and ask the backend if it was "Cubi".
 const long WAKE_LEVEL = 700;
 // Don't re-trigger within this time after a check (saves API calls).
 const unsigned long WAKE_COOLDOWN_MS = 4000;
@@ -518,16 +526,19 @@ String readHttpLine(WiFiClient &client, unsigned long timeoutMs) {
 
 // ================= SEND AUDIO TO BACKEND =================
 
-// Records `totalAudioBytes` of audio, streams it as a WAV multipart POST to
-// `endpoint` (e.g. "/voice" or "/wake"), and fills bodyOut with the JSON
-// response. Returns true on HTTP 200.
+// Records audio that stops when you stop speaking, streams it as a WAV
+// multipart POST to `endpoint` ("/voice" or "/wake"), and fills bodyOut with
+// the JSON response. Returns true on HTTP 200.
+//
+// totalAudioBytes is the MAXIMUM size of the recording (the HTTP
+// Content-Length must be known before the body is sent). If you stop talking
+// early, the rest is filled with silence.
 //
 // If requireVoice is true, the recording is aborted (returning false with
-// lastError = ERR_NO_VOICE) when it is too quiet (nobody spoke).
+// lastError = ERR_NO_VOICE) when nobody spoke at all.
 bool uploadAudio(
     const char *endpoint,
     uint32_t totalAudioBytes,
-    int recordSeconds,
     bool requireVoice,
     String &bodyOut
 ) {
@@ -613,19 +624,22 @@ bool uploadAudio(
     return false;
   }
 
-  // Record audio
+  // Record audio. Recording stops when the speaker stops (SILENCE_MS of
+  // quiet) or when the button is pressed again, or at the maximum length.
   setLeds(false, true, false);
 
   Serial.println();
-  Serial.printf(
-    "Recording for %d seconds. SPEAK NOW!\n",
-    recordSeconds
-  );
+  Serial.println("Recording... SPEAK NOW (stop talking to finish)");
 
   uint8_t pcmBuffer[2048];
 
   uint32_t sentBytes = 0;
-  long peak = 0;
+  long peak = 0;               // loudest sample of the whole clip
+  unsigned long lastVoiceMs = 0;  // when we last heard something loud
+  bool heardVoice = false;
+  // For "press the button again to stop": ignore the button until it has
+  // been released once (it is still held from the press that started us).
+  bool buttonReleased = false;
 
   unsigned long recordingStart = millis();
 
@@ -650,7 +664,8 @@ bool uploadAudio(
       return false;
     }
 
-    // Measure peak audio level
+    // Measure peak audio level of this chunk
+    long chunkPeak = 0;
     for (size_t i = 0; i + 1 < pcmBytes; i += 2) {
       int16_t sample =
           (int16_t)(pcmBuffer[i] | (pcmBuffer[i + 1] << 8));
@@ -658,9 +673,13 @@ bool uploadAudio(
       long amplitude =
           sample < 0 ? -(long)sample : (long)sample;
 
-      if (amplitude > peak) {
-        peak = amplitude;
-      }
+      if (amplitude > chunkPeak) chunkPeak = amplitude;
+    }
+    if (chunkPeak > peak) peak = chunkPeak;
+
+    if (chunkPeak >= VOICE_LEVEL) {
+      heardVoice = true;
+      lastVoiceMs = millis();
     }
 
     if (!writeAll(wifiClient, pcmBuffer, pcmBytes)) {
@@ -672,17 +691,28 @@ bool uploadAudio(
     }
 
     sentBytes += pcmBytes;
+
+    // ---- Decide whether to keep recording ----
+    // Stop when: we heard a voice AND it has been silent for SILENCE_MS,
+    // or the button was pressed again (push-to-stop).
+    bool silenceReached = heardVoice &&
+                          (millis() - lastVoiceMs >= SILENCE_MS);
+    if (!buttonReleased && digitalRead(PIN_BUTTON) == HIGH) {
+      buttonReleased = true;
+    }
+    bool buttonStop = buttonReleased && digitalRead(PIN_BUTTON) == LOW;
+
+    if (silenceReached || buttonStop) {
+      Serial.println(silenceReached ? "Silence -> stop recording."
+                                    : "Button -> stop recording.");
+      break;
+    }
   }
 
   unsigned long elapsed =
       millis() - recordingStart;
 
   Serial.println("Recording complete!");
-
-  Serial.printf(
-    "Audio bytes sent: %lu\n",
-    (unsigned long)sentBytes
-  );
 
   Serial.printf(
     "Recording time: %lu ms\n",
@@ -694,17 +724,35 @@ bool uploadAudio(
     peak
   );
 
-  if (requireVoice) {
-    const long SILENCE_THRESHOLD = 400;
+  if (requireVoice && !heardVoice) {
+    Serial.println("Recording too quiet!");
 
-    if (peak < SILENCE_THRESHOLD) {
-      Serial.println("Recording too quiet!");
+    wifiClient.stop();
+    lastError = ERR_NO_VOICE;
+    return false;
+  }
 
-      wifiClient.stop();
-      lastError = ERR_NO_VOICE;
-      return false;
+  // Pad the rest of the WAV with silence (the Content-Length we already sent
+  // is the maximum size, so the server needs the full body).
+  if (sentBytes < totalAudioBytes) {
+    uint8_t silence[512] = {0};
+    while (sentBytes < totalAudioBytes) {
+      size_t n = totalAudioBytes - sentBytes;
+      if (n > sizeof(silence)) n = sizeof(silence);
+      if (!writeAll(wifiClient, silence, n)) {
+        Serial.println("Audio padding failed!");
+        wifiClient.stop();
+        lastError = ERR_WIFI;
+        return false;
+      }
+      sentBytes += n;
     }
   }
+
+  Serial.printf(
+    "Audio bytes sent: %lu\n",
+    (unsigned long)sentBytes
+  );
 
   // Finish multipart request
   if (!writeAll(
@@ -827,12 +875,12 @@ bool uploadAudio(
   return true;
 }
 
-// Records 5 s and asks Gemini for an answer (the original button flow).
+// Records a question and asks Gemini for an answer (button / wake flow).
 bool streamVoiceToServer(String &answerOut) {
   lcdShow("Listening...", "Speak now");
 
   String body;
-  if (!uploadAudio("/voice", DATA_BYTES, RECORD_SECONDS, true, body)) {
+  if (!uploadAudio("/voice", DATA_BYTES, true, body)) {
     return false;
   }
 
@@ -870,12 +918,12 @@ bool extractJsonBool(const String &json, const char *key) {
   return false;
 }
 
-// Records a short clip and asks the backend whether the wake word was spoken.
+// Records a clip and asks the backend whether the wake word was spoken.
 bool detectWake() {
   Serial.println("[wake] Sound detected -> checking wake word...");
 
   String body;
-  if (!uploadAudio("/wake", WAKE_BYTES, WAKE_RECORD_SECONDS, false, body)) {
+  if (!uploadAudio("/wake", WAKE_BYTES, false, body)) {
     return false;
   }
 
@@ -1066,7 +1114,7 @@ void loop() {
         displayAnswer(answer);
 
         setLeds(false, true, false);
-        lcdShow("Response shown", "Press button");
+        lcdShow("Response shown", "Say Cubi!");
 
       } else {
         // Red = error
@@ -1100,7 +1148,8 @@ void loop() {
 
     setLeds(false, false, true);
     lcdShow("Cubi? Yes!", "Ask a question");
-    delay(600);
+    // Give the speaker a moment to start their question before we record.
+    delay(900);
 
     String answer;
 

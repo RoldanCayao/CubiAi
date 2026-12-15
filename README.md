@@ -110,19 +110,25 @@ GEMINI_MODEL=gemini-3.1-flash-lite
 5. **Ask a question** either way:
    - press the button and speak, **or**
    - say **"Cubi"** clearly; when the LCD shows `Cubi? Yes! / Ask a question`,
-     say your question within the next few seconds.
+     start your question.
+6. **Recording stops automatically** when you stop speaking (about 1.2 s of
+   silence), or immediately if you press the button again, or at the 15-second
+   safety limit. You do not need to count seconds or time your speech.
 
 ### About the wake word
 
 The ESP32 cannot recognise speech by itself, so the wake word is checked on the
 the backend. While idle, the sketch watches the microphone loudness; when it
-hears speech it records a **2-second** clip and sends it to `/wake`. Gemini
-answers YES/NO for "Cubi". If YES, the normal 5-second question recording starts.
+hears speech it records a clip (until you stop speaking, max 4 s) and sends it
+to `/wake`. Gemini answers YES/NO for "Cubi". If YES, the question recording
+starts automatically and ends when you stop talking.
 
 - There is a **4-second cooldown** between wake checks to save API calls.
 - Tune `WAKE_LEVEL` in the sketch if the watcher triggers on background noise
   (raise it) or misses your voice (lower it).
-- The **button always works**, regardless of the wake word.
+- Tune `SILENCE_MS` (default 1200) if recording stops too early or too late.
+- The **button always works**, regardless of the wake word — press it to start,
+  press it again to stop recording early.
 - The wake feature uses one small Gemini call per detected sound; if you want to
   save free-tier quota, use the button instead.
 
