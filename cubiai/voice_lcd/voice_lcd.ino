@@ -1,7 +1,7 @@
 
 /*
  * CubiAI: An IoT-Based Intelligent Voice Assistant
- * ESP32 Full Sketch - Stage 6 (LCD Response)
+ * ESP32 Full Sketch - Corrected Stage 6
  *
  * Hardware:
  * Push Button  -> GPIO 27
@@ -19,8 +19,11 @@
  * SD           -> GPIO 33
  *
  * Flow:
- * Button pressed -> Record 5 seconds -> Send WAV to Flask
- * -> Gemini processes audio -> Receive response -> Display on LCD
+ * Say "Cubi" -> Gemini confirms wake word
+ * -> LCD signals readiness -> Record question
+ * -> Send actual WAV length -> Gemini responds -> LCD displays answer
+ *
+ * Button is also supported as an alternative.
  *
  * LEDs:
  * Red    = Error
@@ -33,9 +36,11 @@
 #include <ESP_I2S.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
+#include <esp_heap_caps.h>
 
 // ================= WIFI SETTINGS =================
 
+// Enter your own Wi-Fi credentials here.
 const char *WIFI_SSID = "PLDTHOMEFIBReaed0";
 const char *WIFI_PASSWORD = "PLDTWIFIkz4gv";
 
@@ -64,39 +69,26 @@ const uint8_t LCD_ADDR = 0x27;
 
 const uint32_t SAMPLE_RATE = 16000;
 
-// There is no fixed recording time any more. The ESP32 records while you
-// speak and stops when you stop:
-//   - recording ends after silenceMs of quiet, OR
-//   - immediately if you press the button again, OR
-//   - at MAX_*_SECONDS as a safety limit (the WAV is padded with silence
-//     up to this length so the HTTP Content-Length is known in advance).
-//
-// The max is kept small on purpose: every byte of padding still has to be
-// uploaded, so a big max makes the whole system feel slow.
-const int MAX_QUESTION_SECONDS = 6;
-const uint32_t DATA_BYTES = SAMPLE_RATE * MAX_QUESTION_SECONDS * 2;
+const int MAX_QUESTION_SECONDS = 3;
+const uint32_t DATA_BYTES = 96000;
 
 const int MAX_WAKE_SECONDS = 2;
-const uint32_t WAKE_BYTES = SAMPLE_RATE * MAX_WAKE_SECONDS * 2;
+const uint32_t WAKE_BYTES =
+    SAMPLE_RATE * MAX_WAKE_SECONDS * 2;
 
-// A chunk is "quiet" when its loudest sample is below this (>>19 scale:
-// quiet room ~50-100, normal voice ~1000-4000).
-const long VOICE_LEVEL = 400;
+// --- Loudness scale (after >>19 and x MIC_GAIN) ---
+// Measured on this board: quiet room ~230, normal speech ~1500-4000.
+// Keep these ABOVE the quiet-room floor (~230), or the quiet room itself
+// counts as "loud". If you want the wake word heard from farther away,
+// lower WAKE_LEVEL a little (e.g. 450) - but never below ~350.
+const long VOICE_LEVEL = 450;   // "someone is talking" during a question
+const long WAKE_LEVEL = 450;    // "sound worth checking" while idle
+const float MIC_GAIN = 4.0f;
 
-// How long to wait for silence before ending a recording.
-// Question: a short pause lets you think, but not so long that it feels
-// stuck. Wake word: a spoken "Cubi" is short, so end the clip quickly.
 const unsigned long QUESTION_SILENCE_MS = 700;
 const unsigned long WAKE_SILENCE_MS = 450;
 
-// Wake-word listening: continuously watch mic loudness; when speech is
-// heard, record a clip and ask the backend if it was "Cubi".
-const long WAKE_LEVEL = 700;
-const float MIC_GAIN = 4.0f;
-// Don't re-trigger within this time after a check (saves API calls).
 const unsigned long WAKE_COOLDOWN_MS = 2500;
-// If nobody spoke during a wake clip (background noise), stop recording
-// quickly instead of waiting for the full clip length.
 const unsigned long WAKE_NO_VOICE_MS = 800;
 
 // ================= GLOBAL VARIABLES =================
@@ -105,10 +97,9 @@ I2SClass i2s;
 LiquidCrystal_I2C lcd(LCD_ADDR, 16, 2);
 
 bool microphoneReady = false;
-
-// When true, the button still works but the wake-word watcher is paused
-// (used while a question is being recorded/answered).
 bool wakePaused = false;
+
+unsigned long lastWifiCheck = 0;
 
 // ================= ERROR CODES =================
 
@@ -118,8 +109,18 @@ const int ERR_BACKEND = 2;
 const int ERR_MIC = 3;
 const int ERR_NO_VOICE = 4;
 const int ERR_SERVER = 5;
+const int ERR_MEMORY = 6;
 
 int lastError = ERR_NONE;
+
+// ================= FUNCTION DECLARATIONS =================
+
+bool sendWavBytes(
+    const char *endpoint,
+    const uint8_t *pcm,
+    uint32_t pcmLen,
+    String &bodyOut
+);
 
 // ================= LED CONTROL =================
 
@@ -189,6 +190,9 @@ int wrapText(
   return count;
 }
 
+// How long to keep the final answer screen visible before going back to idle.
+const unsigned long ANSWER_HOLD_MS = 5000;
+
 void displayAnswer(const String &text) {
   String lines[24];
 
@@ -199,6 +203,8 @@ void displayAnswer(const String &text) {
       total > 0 ? lines[0].c_str() : "",
       total > 1 ? lines[1].c_str() : ""
     );
+    // Short answer: keep it on screen so it can actually be read.
+    delay(ANSWER_HOLD_MS);
     return;
   }
 
@@ -215,6 +221,9 @@ void displayAnswer(const String &text) {
 
     delay(pageDelay);
   }
+
+  // Hold the last page a little longer so the ending can be read.
+  delay(ANSWER_HOLD_MS);
 }
 
 // ================= WIFI CONNECTION =================
@@ -248,6 +257,8 @@ bool connectWiFi() {
     Serial.print("Signal strength: ");
     Serial.print(WiFi.RSSI());
     Serial.println(" dBm");
+
+    lastWifiCheck = millis();
 
     return true;
   }
@@ -356,10 +367,6 @@ bool writeAll(
 
 // ================= READ MICROPHONE =================
 
-// Reads one chunk of INMP441 samples, converts to 16-bit mono PCM.
-// Returns number of PCM bytes written to pcmOut, and sets peakOut to
-// the loudest sample in this chunk (used by wake detection).
-
 size_t readMicChunk(
     uint8_t *pcmOut,
     size_t maxSamples,
@@ -383,19 +390,14 @@ size_t readMicChunk(
       got / sizeof(int32_t);
 
   for (size_t i = 0; i < gotSamples; i++) {
-
-    // Convert INMP441 32-bit reading to 16-bit audio
     long sample = ((long)raw[i]) >> 19;
 
-    // Apply microphone gain
     sample = (long)(sample * MIC_GAIN);
 
-    // Prevent audio clipping
     if (sample > 32767) sample = 32767;
     if (sample < -32768) sample = -32768;
 
     int16_t pcmSample = (int16_t)sample;
-
     uint16_t unsignedSample = (uint16_t)pcmSample;
 
     pcmOut[i * 2] =
@@ -419,8 +421,6 @@ size_t readMicChunk(
 
 // ================= JSON RESPONSE EXTRACTOR =================
 
-// Extracts the value of the JSON "response" field.
-// Handles common JSON escape sequences.
 String extractResponse(const String &json) {
   int key = json.indexOf("\"response\"");
 
@@ -448,52 +448,22 @@ String extractResponse(const String &json) {
     }
 
     if (c == '\\') {
-      if (i + 1 >= json.length()) {
-        return "";
-      }
+      if (i + 1 >= json.length()) return "";
 
       char next = json[++i];
 
       switch (next) {
-        case '"':
-          output += '"';
-          break;
-
-        case '\\':
-          output += '\\';
-          break;
-
-        case '/':
-          output += '/';
-          break;
-
-        case 'b':
-          output += ' ';
-          break;
-
-        case 'f':
-          output += ' ';
-          break;
-
-        case 'n':
-          output += ' ';
-          break;
-
-        case 'r':
-          output += ' ';
-          break;
-
-        case 't':
-          output += ' ';
-          break;
+        case '"': output += '"'; break;
+        case '\\': output += '\\'; break;
+        case '/': output += '/'; break;
+        case 'b': output += ' '; break;
+        case 'f': output += ' '; break;
+        case 'n': output += ' '; break;
+        case 'r': output += ' '; break;
+        case 't': output += ' '; break;
 
         case 'u':
-          // Skip four hexadecimal digits.
-          // The LCD output is kept ASCII-friendly.
-          if (i + 4 >= json.length()) {
-            return "";
-          }
-
+          if (i + 4 >= json.length()) return "";
           i += 4;
           output += '?';
           break;
@@ -507,9 +477,7 @@ String extractResponse(const String &json) {
     }
   }
 
-  if (!closed) {
-    return "";
-  }
+  if (!closed) return "";
 
   output.trim();
   return output;
@@ -517,7 +485,6 @@ String extractResponse(const String &json) {
 
 // ================= HTTP RESPONSE READER =================
 
-// Reads one HTTP line, ending at newline.
 String readHttpLine(WiFiClient &client, unsigned long timeoutMs) {
   String line;
   unsigned long start = millis();
@@ -545,40 +512,15 @@ String readHttpLine(WiFiClient &client, unsigned long timeoutMs) {
   return line;
 }
 
-// ================= SEND AUDIO TO BACKEND =================
+// ================= SEND RECORDED WAV TO BACKEND =================
 
-// Records audio that stops when you stop speaking, streams it as a WAV
-// multipart POST to `endpoint` ("/voice" or "/wake"), and fills bodyOut with
-// the JSON response. Returns true on HTTP 200.
-//
-// totalAudioBytes is the MAXIMUM size of the recording (the HTTP
-// Content-Length must be known before the body is sent). If you stop talking
-// early, the rest is filled with silence.
-//
-// silenceMs       – end the recording after this long of quiet speech.
-// requireVoice    – if true, abort (lastError = ERR_NO_VOICE) when nobody spoke.
-// noVoiceGiveUpMs – if > 0 and nobody has spoken after this long, stop early
-//                   (used for the wake clip so background noise does not
-//                   make us wait for the whole clip).
-bool uploadAudio(
+bool sendWavBytes(
     const char *endpoint,
-    uint32_t totalAudioBytes,
-    unsigned long silenceMs,
-    bool requireVoice,
-    unsigned long noVoiceGiveUpMs,
+    const uint8_t *pcm,
+    uint32_t pcmLen,
     String &bodyOut
 ) {
-  lastError = ERR_NONE;
-
-  if (!microphoneReady) {
-    Serial.println("Microphone is not ready!");
-    lastError = ERR_MIC;
-    return false;
-  }
-
   if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Wi-Fi disconnected! Reconnecting...");
-
     if (!connectWiFi()) {
       lastError = ERR_WIFI;
       return false;
@@ -586,12 +528,11 @@ bool uploadAudio(
   }
 
   WiFiClient wifiClient;
-  wifiClient.setTimeout(30000);
+  wifiClient.setTimeout(60000);
 
   Serial.println("Connecting to Python backend...");
 
   if (!wifiClient.connect(SERVER_IP, SERVER_PORT)) {
-    Serial.println("Backend connection failed, retrying...");
     delay(500);
 
     if (!wifiClient.connect(SERVER_IP, SERVER_PORT)) {
@@ -614,9 +555,8 @@ bool uploadAudio(
       String("\r\n--") + boundary + "--\r\n";
 
   uint32_t bodyLength =
-      44 + totalAudioBytes + head.length() + tail.length();
+      44 + pcmLen + head.length() + tail.length();
 
-  // HTTP request
   wifiClient.print(String("POST ") + endpoint + " HTTP/1.1\r\n");
 
   wifiClient.print(
@@ -636,189 +576,40 @@ bool uploadAudio(
   );
 
   wifiClient.print("Connection: close\r\n\r\n");
-
   wifiClient.print(head);
 
-  // WAV header
   uint8_t wavHeader[44];
-  writeWavHeader(wavHeader, totalAudioBytes);
+  writeWavHeader(wavHeader, pcmLen);
 
-  if (!writeAll(wifiClient, wavHeader, 44)) {
-    Serial.println("Failed to send WAV header!");
+  if (!writeAll(wifiClient, wavHeader, 44) ||
+      !writeAll(wifiClient, pcm, pcmLen) ||
+      !writeAll(
+        wifiClient,
+        (const uint8_t *)tail.c_str(),
+        tail.length()
+      )) {
+    Serial.println("Failed to upload audio!");
     wifiClient.stop();
     lastError = ERR_WIFI;
     return false;
   }
 
-  // Record audio. Recording stops when the speaker stops (SILENCE_MS of
-  // quiet) or when the button is pressed again, or at the maximum length.
-  setLeds(false, true, false);
+  Serial.printf("Audio bytes sent: %lu\n", (unsigned long)pcmLen);
 
-  Serial.println();
-  Serial.println("Recording... SPEAK NOW (stop talking to finish)");
-
-  uint8_t pcmBuffer[2048];
-
-  uint32_t sentBytes = 0;
-  long peak = 0;               // loudest sample of the whole clip
-  unsigned long lastVoiceMs = 0;  // when we last heard something loud
-  bool heardVoice = false;
-  // For "press the button again to stop": ignore the button until it has
-  // been released once (it is still held from the press that started us).
-  bool buttonReleased = false;
-
-  unsigned long recordingStart = millis();
-
-  while (sentBytes < totalAudioBytes) {
-    size_t wantedSamples = 1024;
-
-    if (sentBytes + wantedSamples * 2 > totalAudioBytes) {
-      wantedSamples =
-          (totalAudioBytes - sentBytes) / 2;
-    }
-
-    size_t pcmBytes = readMicChunk(
-      pcmBuffer,
-      wantedSamples
-    );
-
-    if (pcmBytes == 0) {
-      Serial.println("Microphone returned zero bytes!");
-
-      wifiClient.stop();
-      lastError = ERR_MIC;
-      return false;
-    }
-
-    // Measure peak audio level of this chunk
-    long chunkPeak = 0;
-    for (size_t i = 0; i + 1 < pcmBytes; i += 2) {
-      int16_t sample =
-          (int16_t)(pcmBuffer[i] | (pcmBuffer[i + 1] << 8));
-
-      long amplitude =
-          sample < 0 ? -(long)sample : (long)sample;
-
-      if (amplitude > chunkPeak) chunkPeak = amplitude;
-    }
-    if (chunkPeak > peak) peak = chunkPeak;
-
-    if (chunkPeak >= VOICE_LEVEL) {
-      heardVoice = true;
-      lastVoiceMs = millis();
-    }
-
-    if (!writeAll(wifiClient, pcmBuffer, pcmBytes)) {
-      Serial.println("Audio transmission failed!");
-
-      wifiClient.stop();
-      lastError = ERR_WIFI;
-      return false;
-    }
-
-    sentBytes += pcmBytes;
-
-    // ---- Decide whether to keep recording ----
-    // Stop when: we heard a voice AND it has been silent for silenceMs,
-    // or the button was pressed again (push-to-stop).
-    bool silenceReached = heardVoice &&
-                          (millis() - lastVoiceMs >= silenceMs);
-    if (!buttonReleased && digitalRead(PIN_BUTTON) == HIGH) {
-      buttonReleased = true;
-    }
-    bool buttonStop = buttonReleased && digitalRead(PIN_BUTTON) == LOW;
-
-    // Nobody spoke at all and the "give up" window passed (wake clip only).
-    bool noVoiceTimeOut = !heardVoice && noVoiceGiveUpMs > 0 &&
-                          (millis() - recordingStart >= noVoiceGiveUpMs);
-
-    if (silenceReached || buttonStop || noVoiceTimeOut) {
-      Serial.println(silenceReached ? "Silence -> stop recording."
-                                    : buttonStop ? "Button -> stop recording."
-                                                 : "No voice -> stop recording.");
-      break;
-    }
-  }
-
-  unsigned long elapsed =
-      millis() - recordingStart;
-
-  Serial.println("Recording complete!");
-
-  Serial.printf(
-    "Recording time: %lu ms\n",
-    elapsed
-  );
-
-  Serial.printf(
-    "Peak level: %ld (0-32767)\n",
-    peak
-  );
-
-  if (requireVoice && !heardVoice) {
-    Serial.println("Recording too quiet!");
-
-    wifiClient.stop();
-    lastError = ERR_NO_VOICE;
-    return false;
-  }
-
-  // Pad the rest of the WAV with silence (the Content-Length we already sent
-  // is the maximum size, so the server needs the full body).
-  if (sentBytes < totalAudioBytes) {
-    uint8_t silence[512] = {0};
-    while (sentBytes < totalAudioBytes) {
-      size_t n = totalAudioBytes - sentBytes;
-      if (n > sizeof(silence)) n = sizeof(silence);
-      if (!writeAll(wifiClient, silence, n)) {
-        Serial.println("Audio padding failed!");
-        wifiClient.stop();
-        lastError = ERR_WIFI;
-        return false;
-      }
-      sentBytes += n;
-    }
-  }
-
-  Serial.printf(
-    "Audio bytes sent: %lu\n",
-    (unsigned long)sentBytes
-  );
-
-  // Finish multipart request
-  if (!writeAll(
-    wifiClient,
-    (const uint8_t *)tail.c_str(),
-    tail.length()
-  )) {
-    Serial.println("Failed to send multipart footer!");
-
-    wifiClient.stop();
-    lastError = ERR_WIFI;
-    return false;
-  }
-
-  // Wait for backend
-  setLeds(false, true, false);
-  lcdShow("Thinking...", "Wait for it!");
-
+  // Wait for HTTP response
   Serial.println("Waiting for AI response...");
 
-  // Read HTTP status
-  String statusLine = readHttpLine(wifiClient, 30000);
+  String statusLine = readHttpLine(wifiClient, 60000);
 
   Serial.print("HTTP Status: ");
   Serial.println(statusLine);
 
   if (statusLine.length() == 0) {
-    Serial.println("No HTTP response received!");
-
     wifiClient.stop();
     lastError = ERR_SERVER;
     return false;
   }
 
-  // Read HTTP headers and Content-Length
   int contentLength = -1;
 
   unsigned long headerStart = millis();
@@ -826,59 +617,36 @@ bool uploadAudio(
   while (millis() - headerStart < 30000) {
     String line = readHttpLine(wifiClient, 10000);
 
-    if (line.length() == 0) {
-      break;
-    }
+    if (line.length() == 0) break;
 
-    String lowerLine = line;
-    lowerLine.toLowerCase();
+    String lower = line;
+    lower.toLowerCase();
 
-    if (lowerLine.startsWith("content-length:")) {
-      contentLength = lowerLine.substring(15).toInt();
+    if (lower.startsWith("content-length:")) {
+      contentLength = lower.substring(15).toInt();
     }
   }
 
-  Serial.print("Response Content-Length: ");
-  Serial.println(contentLength);
-
-  // Read response body
   String body;
   body.reserve(contentLength > 0 ? contentLength : 1024);
 
   unsigned long responseStart = millis();
 
-  if (contentLength >= 0) {
-    while (
-      body.length() < (unsigned int)contentLength &&
-      millis() - responseStart < 60000
-    ) {
-      while (
-        wifiClient.available() &&
-        body.length() < (unsigned int)contentLength
-      ) {
-        body += (char)wifiClient.read();
-      }
-
-      if (!wifiClient.connected() && !wifiClient.available()) {
-        break;
-      }
-
-      delay(5);
+  while (millis() - responseStart < 60000) {
+    while (wifiClient.available()) {
+      body += (char)wifiClient.read();
     }
-  } else {
-    while (
-      wifiClient.connected() || wifiClient.available()
-    ) {
-      while (wifiClient.available()) {
-        body += (char)wifiClient.read();
-      }
 
-      if (millis() - responseStart > 60000) {
-        break;
-      }
-
-      delay(5);
+    if (contentLength >= 0 &&
+        body.length() >= (unsigned int)contentLength) {
+      break;
     }
+
+    if (!wifiClient.connected() && !wifiClient.available()) {
+      break;
+    }
+
+    delay(5);
   }
 
   wifiClient.stop();
@@ -886,17 +654,14 @@ bool uploadAudio(
   Serial.println("Backend response:");
   Serial.println(body);
 
-  // Check HTTP status
   if (statusLine.indexOf("200") < 0) {
     Serial.println("Backend returned an error!");
     lastError = ERR_SERVER;
     return false;
   }
 
-  if (
-    contentLength >= 0 &&
-    body.length() != (unsigned int)contentLength
-  ) {
+  if (contentLength >= 0 &&
+      body.length() != (unsigned int)contentLength) {
     Serial.println("Incomplete HTTP response body!");
     lastError = ERR_SERVER;
     return false;
@@ -906,12 +671,228 @@ bool uploadAudio(
   return true;
 }
 
-// Records a question and asks Gemini for an answer (button / wake flow).
+// ================= RECORD AUDIO THEN UPLOAD =================
+
+// Records audio into RAM first.
+// Uploads ONLY the actual recorded bytes.
+// No fixed-length silence padding is sent.
+
+bool uploadAudio(
+    const char *endpoint,
+    uint32_t totalAudioBytes,
+    unsigned long silenceMs,
+    bool requireVoice,
+    unsigned long noVoiceGiveUpMs,
+    String &bodyOut
+) {
+  lastError = ERR_NONE;
+
+  if (!microphoneReady) {
+    Serial.println("Microphone is not ready!");
+    lastError = ERR_MIC;
+    return false;
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Wi-Fi disconnected!");
+
+    if (!connectWiFi()) {
+      lastError = ERR_WIFI;
+      return false;
+    }
+  }
+
+  // Allocate audio buffer.
+  // A six-second recording at 16 kHz / 16-bit needs 192,000 bytes.
+  uint8_t *audioBuffer = (uint8_t *)heap_caps_malloc(
+    totalAudioBytes,
+    MALLOC_CAP_8BIT
+  );
+
+  if (!audioBuffer) {
+    Serial.println("Not enough RAM for audio recording!");
+    Serial.printf(
+      "Requested: %lu bytes | Free heap: %lu bytes\n",
+      (unsigned long)totalAudioBytes,
+      (unsigned long)ESP.getFreeHeap()
+    );
+
+    lastError = ERR_MEMORY;
+    return false;
+  }
+
+  Serial.printf(
+    "Audio buffer allocated: %lu bytes\n",
+    (unsigned long)totalAudioBytes
+  );
+
+  setLeds(false, true, false);
+
+  Serial.println();
+  Serial.println("Recording... SPEAK NOW");
+  lcdShow("Listening...", "Speak now");
+
+  uint32_t recordedBytes = 0;
+
+  long peak = 0;
+  unsigned long lastVoiceMs = 0;
+
+  bool heardVoice = false;
+  bool buttonReleased = false;
+
+  unsigned long recordingStart = millis();
+
+  uint8_t pcmBuffer[2048];
+
+  while (recordedBytes < totalAudioBytes) {
+    size_t wantedSamples = 1024;
+
+    if (recordedBytes + wantedSamples * 2 > totalAudioBytes) {
+      wantedSamples =
+          (totalAudioBytes - recordedBytes) / 2;
+    }
+
+    long chunkPeak = 0;
+
+    size_t pcmBytes = readMicChunk(
+      pcmBuffer,
+      wantedSamples,
+      &chunkPeak
+    );
+
+    if (pcmBytes == 0) {
+      Serial.println("Microphone returned zero bytes!");
+      free(audioBuffer);
+      lastError = ERR_MIC;
+      return false;
+    }
+
+    if (chunkPeak > peak) {
+      peak = chunkPeak;
+    }
+
+    if (chunkPeak >= VOICE_LEVEL) {
+      heardVoice = true;
+      lastVoiceMs = millis();
+    }
+
+    // Store actual microphone audio in RAM.
+    memcpy(
+      audioBuffer + recordedBytes,
+      pcmBuffer,
+      pcmBytes
+    );
+
+    recordedBytes += pcmBytes;
+
+    // Detect release of the original button press.
+    if (!buttonReleased && digitalRead(PIN_BUTTON) == HIGH) {
+      buttonReleased = true;
+    }
+
+    // Stop when the user presses the button again.
+    bool buttonStop =
+        buttonReleased && digitalRead(PIN_BUTTON) == LOW;
+
+    // Stop after the configured silence duration.
+    bool silenceReached =
+        heardVoice &&
+        (millis() - lastVoiceMs >= silenceMs);
+
+    // Wake recording can stop early if no voice was detected.
+    bool noVoiceTimeout =
+        !heardVoice &&
+        noVoiceGiveUpMs > 0 &&
+        (millis() - recordingStart >= noVoiceGiveUpMs);
+
+    if (buttonStop || silenceReached || noVoiceTimeout) {
+      if (buttonStop) {
+        Serial.println("Button pressed -> stop recording.");
+      } else if (silenceReached) {
+        Serial.println("Silence detected -> stop recording.");
+      } else {
+        Serial.println("No voice detected -> stop recording.");
+      }
+
+      break;
+    }
+  }
+
+  unsigned long elapsed = millis() - recordingStart;
+
+  Serial.println("Recording complete!");
+
+  Serial.printf(
+    "Recording time: %lu ms\n",
+    elapsed
+  );
+
+  Serial.printf(
+    "Peak level: %ld\n",
+    peak
+  );
+
+  Serial.printf(
+    "Actual audio bytes: %lu\n",
+    (unsigned long)recordedBytes
+  );
+
+  // Reject empty or quiet recordings.
+  if (requireVoice && !heardVoice) {
+    Serial.println("Recording too quiet!");
+
+    free(audioBuffer);
+    lastError = ERR_NO_VOICE;
+    return false;
+  }
+
+  if (recordedBytes < 800) {
+    Serial.println("Audio recording is too short!");
+
+    free(audioBuffer);
+    lastError = ERR_NO_VOICE;
+    return false;
+  }
+
+  // Upload only the actual recorded audio.
+  // WAV header and Content-Length are generated using recordedBytes.
+  lcdShow("Thinking...", "Wait for it!");
+  setLeds(false, true, false);
+
+  Serial.println("Uploading actual recorded audio...");
+
+  bool success = sendWavBytes(
+    endpoint,
+    audioBuffer,
+    recordedBytes,
+    bodyOut
+  );
+
+  // Release RAM after upload.
+  free(audioBuffer);
+
+  if (!success) {
+    return false;
+  }
+
+  return true;
+}
+
+// ================= QUESTION / VOICE FLOW =================
+
 bool streamVoiceToServer(String &answerOut) {
   lcdShow("Listening...", "Speak now");
 
   String body;
-  if (!uploadAudio("/voice", DATA_BYTES, QUESTION_SILENCE_MS, true, 0, body)) {
+
+  if (!uploadAudio(
+        "/voice",
+        DATA_BYTES,
+        QUESTION_SILENCE_MS,
+        true,
+        0,
+        body
+      )) {
     return false;
   }
 
@@ -934,71 +915,248 @@ bool streamVoiceToServer(String &answerOut) {
 
 // ================= WAKE WORD =================
 
-// Extracts the JSON boolean value of a key, e.g. "wake":true -> true.
 bool extractJsonBool(const String &json, const char *key) {
   String needle = String("\"") + key + "\"";
+
   int k = json.indexOf(needle);
   if (k < 0) return false;
+
   int colon = json.indexOf(':', k);
   if (colon < 0) return false;
 
   int t = json.indexOf("true", colon);
   int f = json.indexOf("false", colon);
+
   if (t < 0 && f < 0) return false;
-  if (t >= 0 && (f < 0 || t < f)) return true;
-  return false;
+
+  return (t >= 0 && (f < 0 || t < f));
 }
 
-// Records a clip and asks the backend whether the wake word was spoken.
-bool detectWake() {
-  Serial.println("[wake] Sound detected -> checking wake word...");
-
-  String body;
-  if (!uploadAudio("/wake", WAKE_BYTES, WAKE_SILENCE_MS, false,
-                   WAKE_NO_VOICE_MS, body)) {
+// Record a wake clip first, then send it to Gemini.
+bool sendWakeClip(
+    String &bodyOut,
+    const uint8_t *prefix = nullptr,
+    size_t prefixLen = 0
+) {
+  if (!microphoneReady) {
+    lastError = ERR_MIC;
     return false;
   }
 
-  bool heard = extractJsonBool(body, "wake");
-  Serial.printf("[wake] result: %s\n", heard ? "YES" : "no");
-  return heard;
+  uint8_t *clip = (uint8_t *)malloc(WAKE_BYTES);
+
+  if (!clip) {
+    Serial.println("[wake] Out of memory for wake clip!");
+    lastError = ERR_MEMORY;
+    return false;
+  }
+
+  uint32_t used = 0;
+
+  long peak = 0;
+  unsigned long lastVoiceMs = millis();
+
+  bool heardVoice = false;
+
+  unsigned long start = millis();
+
+  // Include the samples that triggered detection.
+  if (prefix && prefixLen && prefixLen <= WAKE_BYTES) {
+    memcpy(clip, prefix, prefixLen);
+    used = prefixLen;
+    heardVoice = true;
+  }
+
+  Serial.println("[wake] Recording wake clip...");
+
+  setLeds(false, true, false);
+
+  while (used < WAKE_BYTES) {
+    size_t wantedSamples = 1024;
+
+    if (used + wantedSamples * 2 > WAKE_BYTES) {
+      wantedSamples = (WAKE_BYTES - used) / 2;
+    }
+
+    uint8_t pcm[2048];
+
+    long chunkPeak = 0;
+
+    size_t pcmBytes = readMicChunk(
+      pcm,
+      wantedSamples,
+      &chunkPeak
+    );
+
+    if (pcmBytes == 0) break;
+
+    if (chunkPeak > peak) {
+      peak = chunkPeak;
+    }
+
+    if (chunkPeak >= VOICE_LEVEL) {
+      heardVoice = true;
+      lastVoiceMs = millis();
+    }
+
+    memcpy(clip + used, pcm, pcmBytes);
+    used += pcmBytes;
+
+    if (heardVoice &&
+        millis() - lastVoiceMs >= WAKE_SILENCE_MS) {
+      Serial.println("[wake] Silence detected -> clip complete.");
+      break;
+    }
+  }
+
+  Serial.printf(
+    "[wake] Clip: %lu bytes, peak=%ld, time=%lu ms\n",
+    (unsigned long)used,
+    peak,
+    (unsigned long)(millis() - start)
+  );
+
+  if (!heardVoice || used < 800) {
+    Serial.println("[wake] No voice in clip!");
+
+    free(clip);
+    setLeds(false, false, false);
+
+    return false;
+  }
+
+  lcdShow("Checking Cubi...", "Please wait");
+
+  bool success = sendWavBytes(
+    "/wake",
+    clip,
+    used,
+    bodyOut
+  );
+
+  free(clip);
+
+  return success;
 }
 
-// Watches the microphone for speech while idle (non-blocking, called from loop).
-// When loudness passes WAKE_LEVEL, records a short clip and checks for "Cubi".
-// Returns true if the wake word was detected (caller should then run the
-// normal question flow).
+// A clap is a very short, very loud impulse. Speech ("Cubi") is a
+// sustained sound that lasts a few hundred milliseconds.
+//
+// To stop claps from waking the AI, we require the loudness to be
+// continuous for at least VOICE_SUSTAIN_MS (250 ms) before we even ask
+// Gemini. One chunk is 32 ms of audio, so that is about 8 loud chunks in a
+// row, spread over real time.
+const unsigned long VOICE_SUSTAIN_MS = 250;
+
+// Very loud, very sharp peaks are usually claps/pops. If a chunk is louder
+// than this and is NOT followed by sustained sound, we ignore it.
+const long CLAP_PEAK_LEVEL = 20000;
+
+// Continuously checks for speech and sends a short clip to Gemini.
 bool checkWakeWord() {
   static unsigned long lastWakeAttempt = 0;
   static unsigned long lastSoundCheck = 0;
 
+  // When the current loud run started.
+  static unsigned long loudRunStart = 0;
+  static bool loudRunActive = false;
+
+  // Preserve the beginning of the spoken wake word (up to 500 ms = 16 KB).
+  static uint8_t prefixBuffer[16384];
+  static size_t prefixLength = 0;
+
   if (wakePaused) return false;
 
   unsigned long now = millis();
-  if (now - lastSoundCheck < 50) return false;
+
+  // Read at most once every 32 ms: that matches the 512-sample chunk
+  // (512 / 16000 = 32 ms), so the mic buffer never gets behind real time.
+  if (now - lastSoundCheck < 32) {
+    return false;
+  }
+
   lastSoundCheck = now;
 
-  // Peek at a small chunk of mic samples to see if there is a loud sound.
-  // We cannot "unread" samples, so grab 512 samples; if it's quiet we accept
-  // losing them (50 ms of audio) and continue listening.
   static uint8_t peekBuf[1024];
+
   long peak = 0;
-  size_t n = readMicChunk(peekBuf, 512, &peak);
+
+  size_t n = readMicChunk(
+    peekBuf,
+    512,
+    &peak
+  );
+
   if (n == 0) return false;
 
-  if (peak < WAKE_LEVEL) return false;  // quiet, keep listening
+  bool isLoud = (peak >= WAKE_LEVEL);
 
-  // Cooldown so we don't fire on every syllable
-  if (now - lastWakeAttempt < WAKE_COOLDOWN_MS) return false;
+  // Count how long the loud sound has lasted.
+  if (isLoud) {
+    if (!loudRunActive) {
+      loudRunActive = true;
+      loudRunStart = now;
+      prefixLength = 0;
+    }
+  } else {
+    // Quiet chunk = the loud run ended. Reset everything.
+    loudRunActive = false;
+    prefixLength = 0;
+    return false;
+  }
+
+  // Keep the beginning of the loud run (up to the buffer size).
+  if (prefixLength + n <= sizeof(prefixBuffer)) {
+    memcpy(prefixBuffer + prefixLength, peekBuf, n);
+    prefixLength += n;
+  }
+
+  unsigned long loudFor = now - loudRunStart;
+
+  // A clap is loud for only ~10-30 ms. Speech lasts longer.
+  if (loudFor < VOICE_SUSTAIN_MS) {
+    return false;
+  }
+
+  // Prevent repeated wake checks during cooldown.
+  if (now - lastWakeAttempt < WAKE_COOLDOWN_MS) {
+    return false;
+  }
+
+  // If the loud run started with a very sharp clap-level peak and the
+  // whole run is still very short, treat it as noise.
+  if (peak >= CLAP_PEAK_LEVEL && loudFor < VOICE_SUSTAIN_MS + 120) {
+    Serial.println("[wake] sharp sound (clap?) ignored");
+    loudRunActive = false;
+    prefixLength = 0;
+    return false;
+  }
+
   lastWakeAttempt = now;
+  loudRunActive = false;
 
-  wakePaused = true;  // pause watcher while we check
-  bool woke = detectWake();
+  Serial.println("[wake] Sustained speech detected. Checking with Gemini...");
+
+  wakePaused = true;
+
+  String body;
+
+  bool sent = sendWakeClip(
+    body,
+    prefixBuffer,
+    prefixLength
+  );
+
+  bool woke = sent && extractJsonBool(body, "wake");
+
+  Serial.printf(
+    "[wake] Result: %s\n",
+    woke ? "YES" : "NO"
+  );
+
+  prefixLength = 0;
   wakePaused = false;
 
-  // If this was NOT the wake word, uploadAudio() has left the LCD on
-  // "Thinking..." and the yellow LED on. Restore the idle screen so the
-  // device never looks stuck.
   if (!woke) {
     setLeds(false, false, false);
     lcdShow("CubiAI ready", "Say Cubi!");
@@ -1007,57 +1165,6 @@ bool checkWakeWord() {
   return woke;
 }
 
-// ================= SETUP =================
-
-void setup() {
-  Serial.begin(115200);
-  delay(500);
-
-  Serial.println();
-  Serial.println("=== CubiAI: ESP32 Voice Assistant ===");
-
-  pinMode(LED_RED, OUTPUT);
-  pinMode(LED_YELLOW, OUTPUT);
-  pinMode(LED_GREEN, OUTPUT);
-
-  pinMode(PIN_BUTTON, INPUT_PULLUP);
-
-  setLeds(false, false, false);
-
-  // LCD
-  Wire.begin(LCD_SDA, LCD_SCL);
-
-  lcd.init();
-  lcd.backlight();
-
-  lcdShow("CubiAI", "Starting...");
-
-  Serial.println("LCD ready");
-
-  // Wi-Fi
-  lcdShow("Wi-Fi", "Connecting...");
-
-  bool wifiReady = connectWiFi();
-
-  // Microphone
-  microphoneReady = startMicrophone();
-
-  if (!wifiReady || !microphoneReady) {
-    setLeds(true, false, false);
-    lcdShow("Error", "Init failed");
-
-    Serial.println("Initialization failed!");
-    return;
-  }
-
-  setLeds(false, false, false);
-
-  lcdShow("CubiAI ready", "Say Cubi!");
-
-  Serial.println();
-  Serial.println("CubiAI is ready!");
-  Serial.println("Say 'Cubi' (wake word) OR press the button.");
-}
 
 // ================= ERROR MESSAGES =================
 
@@ -1083,6 +1190,10 @@ void showError() {
       lcdShow("AI error", "Try again");
       break;
 
+    case ERR_MEMORY:
+      lcdShow("RAM not enough", "Audio buffer");
+      break;
+
     default:
       lcdShow("Error", "Try again");
       break;
@@ -1090,8 +1201,6 @@ void showError() {
 }
 
 // ================= WIFI WATCHDOG =================
-
-unsigned long lastWifiCheck = 0;
 
 void checkWiFi() {
   if (WiFi.status() == WL_CONNECTED) {
@@ -1118,15 +1227,70 @@ void checkWiFi() {
   }
 }
 
-// ================= MAIN LOOP =================
+// ================= IDLE SCREEN =================
 
-// After a question is answered (by button or wake word), show the idle screen.
 void showIdle() {
   setLeds(false, false, false);
+
   lcdShow("CubiAI ready", "Say Cubi!");
+
   Serial.println();
-  Serial.println("Ready. Say 'Cubi' or press the button again.");
+  Serial.println("Ready. Say 'Cubi' or press the button.");
 }
+
+// ================= SETUP =================
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  Serial.println();
+  Serial.println("=== CubiAI: ESP32 Voice Assistant ===");
+
+  pinMode(LED_RED, OUTPUT);
+  pinMode(LED_YELLOW, OUTPUT);
+  pinMode(LED_GREEN, OUTPUT);
+
+  pinMode(PIN_BUTTON, INPUT_PULLUP);
+
+  setLeds(false, false, false);
+
+  // LCD initialization
+  Wire.begin(LCD_SDA, LCD_SCL);
+
+  lcd.init();
+  lcd.backlight();
+
+  lcdShow("CubiAI", "Starting...");
+
+  Serial.println("LCD ready");
+
+  // Wi-Fi initialization
+  lcdShow("Wi-Fi", "Connecting...");
+
+  bool wifiReady = connectWiFi();
+
+  // Microphone initialization
+  microphoneReady = startMicrophone();
+
+  if (!wifiReady || !microphoneReady) {
+    setLeds(true, false, false);
+    lcdShow("Error", "Init failed");
+
+    Serial.println("Initialization failed!");
+    return;
+  }
+
+  setLeds(false, false, false);
+
+  lcdShow("CubiAI ready", "Say Cubi!");
+
+  Serial.println();
+  Serial.println("CubiAI is ready!");
+  Serial.println("Say 'Cubi' OR press the button.");
+}
+
+// ================= MAIN LOOP =================
 
 void loop() {
   if (!microphoneReady) {
@@ -1136,11 +1300,13 @@ void loop() {
 
   checkWiFi();
 
-  // ----- Path 1: button (unchanged) -----
+  // ============================================
+  // PATH 1: BUTTON ACTIVATION
+  // ============================================
+
   if (digitalRead(PIN_BUTTON) == LOW) {
     delay(50);
 
-    // Confirm button press
     if (digitalRead(PIN_BUTTON) == LOW) {
       Serial.println();
       Serial.println("Button pressed!");
@@ -1148,16 +1314,11 @@ void loop() {
       String answer;
 
       if (streamVoiceToServer(answer)) {
-        // Green = AI response received
         setLeds(false, false, true);
 
+        // Shows the answer and holds it for ANSWER_HOLD_MS.
         displayAnswer(answer);
-
-        setLeds(false, true, false);
-        lcdShow("Response shown", "Say Cubi!");
-
       } else {
-        // Red = error
         setLeds(true, false, false);
 
         showError();
@@ -1167,7 +1328,7 @@ void loop() {
 
       setLeds(false, false, false);
 
-      // Wait for button release
+      // Wait for button release.
       while (digitalRead(PIN_BUTTON) == LOW) {
         delay(20);
       }
@@ -1179,28 +1340,30 @@ void loop() {
     return;
   }
 
-  // ----- Path 2: wake word "Cubi" -----
-  // The mic is watched continuously. When someone speaks a short clip goes
-  // to the backend; if Gemini hears "Cubi", we run the normal question flow.
+  // ============================================
+  // PATH 2: WAKE WORD "CUBI"
+  // ============================================
+
   if (checkWakeWord()) {
     Serial.println();
-    Serial.println("Wake word 'Cubi' heard!");
+    Serial.println("Wake word 'Cubi' recognized!");
 
+    // Confirm wake word to the user.
     setLeds(false, false, true);
-    lcdShow("Cubi? Yes!", "Ask a question");
 
-    // No pause: the user is already speaking, so start recording the
-    // question right away. Recording still stops after 0.7 s of silence.
+    lcdShow("Cubi detected!", "Get ready...");
+
+    // Give the user time to hear/see the signal.
+    delay(1000);
+
+    // Start recording the question AFTER the signal.
     String answer;
 
     if (streamVoiceToServer(answer)) {
       setLeds(false, false, true);
 
+      // Shows the answer and holds it for ANSWER_HOLD_MS.
       displayAnswer(answer);
-
-      setLeds(false, true, false);
-      lcdShow("Response shown", "Say Cubi again");
-
     } else {
       setLeds(true, false, false);
 
