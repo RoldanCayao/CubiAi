@@ -66,27 +66,38 @@ const uint32_t SAMPLE_RATE = 16000;
 
 // There is no fixed recording time any more. The ESP32 records while you
 // speak and stops when you stop:
-//   - recording ends after SILENCE_MS of quiet (default 1.2 s), OR
+//   - recording ends after silenceMs of quiet, OR
 //   - immediately if you press the button again, OR
 //   - at MAX_*_SECONDS as a safety limit (the WAV is padded with silence
 //     up to this length so the HTTP Content-Length is known in advance).
-const int MAX_QUESTION_SECONDS = 15;
+//
+// The max is kept small on purpose: every byte of padding still has to be
+// uploaded, so a big max makes the whole system feel slow.
+const int MAX_QUESTION_SECONDS = 6;
 const uint32_t DATA_BYTES = SAMPLE_RATE * MAX_QUESTION_SECONDS * 2;
 
-const int MAX_WAKE_SECONDS = 4;
+const int MAX_WAKE_SECONDS = 2;
 const uint32_t WAKE_BYTES = SAMPLE_RATE * MAX_WAKE_SECONDS * 2;
 
 // A chunk is "quiet" when its loudest sample is below this (>>19 scale:
 // quiet room ~50-100, normal voice ~1000-4000).
 const long VOICE_LEVEL = 400;
-const unsigned long SILENCE_MS = 1200;
+
+// How long to wait for silence before ending a recording.
+// Question: a short pause lets you think, but not so long that it feels
+// stuck. Wake word: a spoken "Cubi" is short, so end the clip quickly.
+const unsigned long QUESTION_SILENCE_MS = 700;
+const unsigned long WAKE_SILENCE_MS = 450;
 
 // Wake-word listening: continuously watch mic loudness; when speech is
 // heard, record a clip and ask the backend if it was "Cubi".
 const long WAKE_LEVEL = 700;
 const float MIC_GAIN = 4.0f;
 // Don't re-trigger within this time after a check (saves API calls).
-const unsigned long WAKE_COOLDOWN_MS = 4000;
+const unsigned long WAKE_COOLDOWN_MS = 2500;
+// If nobody spoke during a wake clip (background noise), stop recording
+// quickly instead of waiting for the full clip length.
+const unsigned long WAKE_NO_VOICE_MS = 800;
 
 // ================= GLOBAL VARIABLES =================
 
@@ -544,12 +555,17 @@ String readHttpLine(WiFiClient &client, unsigned long timeoutMs) {
 // Content-Length must be known before the body is sent). If you stop talking
 // early, the rest is filled with silence.
 //
-// If requireVoice is true, the recording is aborted (returning false with
-// lastError = ERR_NO_VOICE) when nobody spoke at all.
+// silenceMs       – end the recording after this long of quiet speech.
+// requireVoice    – if true, abort (lastError = ERR_NO_VOICE) when nobody spoke.
+// noVoiceGiveUpMs – if > 0 and nobody has spoken after this long, stop early
+//                   (used for the wake clip so background noise does not
+//                   make us wait for the whole clip).
 bool uploadAudio(
     const char *endpoint,
     uint32_t totalAudioBytes,
+    unsigned long silenceMs,
     bool requireVoice,
+    unsigned long noVoiceGiveUpMs,
     String &bodyOut
 ) {
   lastError = ERR_NONE;
@@ -703,18 +719,23 @@ bool uploadAudio(
     sentBytes += pcmBytes;
 
     // ---- Decide whether to keep recording ----
-    // Stop when: we heard a voice AND it has been silent for SILENCE_MS,
+    // Stop when: we heard a voice AND it has been silent for silenceMs,
     // or the button was pressed again (push-to-stop).
     bool silenceReached = heardVoice &&
-                          (millis() - lastVoiceMs >= SILENCE_MS);
+                          (millis() - lastVoiceMs >= silenceMs);
     if (!buttonReleased && digitalRead(PIN_BUTTON) == HIGH) {
       buttonReleased = true;
     }
     bool buttonStop = buttonReleased && digitalRead(PIN_BUTTON) == LOW;
 
-    if (silenceReached || buttonStop) {
+    // Nobody spoke at all and the "give up" window passed (wake clip only).
+    bool noVoiceTimeOut = !heardVoice && noVoiceGiveUpMs > 0 &&
+                          (millis() - recordingStart >= noVoiceGiveUpMs);
+
+    if (silenceReached || buttonStop || noVoiceTimeOut) {
       Serial.println(silenceReached ? "Silence -> stop recording."
-                                    : "Button -> stop recording.");
+                                    : buttonStop ? "Button -> stop recording."
+                                                 : "No voice -> stop recording.");
       break;
     }
   }
@@ -890,7 +911,7 @@ bool streamVoiceToServer(String &answerOut) {
   lcdShow("Listening...", "Speak now");
 
   String body;
-  if (!uploadAudio("/voice", DATA_BYTES, true, body)) {
+  if (!uploadAudio("/voice", DATA_BYTES, QUESTION_SILENCE_MS, true, 0, body)) {
     return false;
   }
 
@@ -933,7 +954,8 @@ bool detectWake() {
   Serial.println("[wake] Sound detected -> checking wake word...");
 
   String body;
-  if (!uploadAudio("/wake", WAKE_BYTES, false, body)) {
+  if (!uploadAudio("/wake", WAKE_BYTES, WAKE_SILENCE_MS, false,
+                   WAKE_NO_VOICE_MS, body)) {
     return false;
   }
 
@@ -973,6 +995,14 @@ bool checkWakeWord() {
   wakePaused = true;  // pause watcher while we check
   bool woke = detectWake();
   wakePaused = false;
+
+  // If this was NOT the wake word, uploadAudio() has left the LCD on
+  // "Thinking..." and the yellow LED on. Restore the idle screen so the
+  // device never looks stuck.
+  if (!woke) {
+    setLeds(false, false, false);
+    lcdShow("CubiAI ready", "Say Cubi!");
+  }
 
   return woke;
 }
@@ -1158,9 +1188,9 @@ void loop() {
 
     setLeds(false, false, true);
     lcdShow("Cubi? Yes!", "Ask a question");
-    // Give the speaker a moment to start their question before we record.
-    delay(900);
 
+    // No pause: the user is already speaking, so start recording the
+    // question right away. Recording still stops after 0.7 s of silence.
     String answer;
 
     if (streamVoiceToServer(answer)) {

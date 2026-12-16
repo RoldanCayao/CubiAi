@@ -21,12 +21,16 @@ from google.genai import types
 load_dotenv()
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-# Primary model, then fallbacks if the primary is overloaded (503).
-MODEL_CHAIN = [
-    os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
-    "gemini-3.1-flash-lite",
-    "gemini-3.5-flash-lite",
-]
+# Model order: fastest working model first. Measured on this network:
+#   gemini-3.5-flash-lite  ~1.2 s
+#   gemini-3.1-flash-lite  ~3-14 s (first call slow)
+#   gemini-3.8-flash       often overloaded (503), avoided
+# The list is de-duplicated so the same model is never tried twice.
+_env_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+MODEL_CHAIN = []
+for _m in (_env_model, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+    if _m and _m not in MODEL_CHAIN:
+        MODEL_CHAIN.append(_m)
 GEMINI_MODEL = MODEL_CHAIN[0]
 
 # Create the Gemini client once at startup (if we have a key).
@@ -65,6 +69,8 @@ WAKE_PROMPT = (
 )
 
 
+
+
 def wav_info(audio_bytes):
     """Read basic details from WAV bytes. Returns a dict or None if not valid WAV."""
     try:
@@ -84,6 +90,10 @@ def ask_gemini(parts):
     """Send content to Gemini, trying each model in the chain until one works.
 
     Returns (text, model_used) or raises the last error.
+
+    Each attempt is fast-fail: no long internal retry loop (the SDK normally
+    retries 3 times with backoff, which can hang for a long time when a model
+    is overloaded). If a model is busy we want to move to the next one NOW.
     """
     last_error = None
     for model in MODEL_CHAIN:
@@ -94,6 +104,11 @@ def ask_gemini(parts):
                 config=types.GenerateContentConfig(
                     system_instruction=SYSTEM_INSTRUCTION,
                     automatic_continuation=False,
+                    # Fail fast so a busy model does not stall the request.
+                    http_options=types.HttpOptions(
+                        timeout=30000,  # 30 s max per model attempt
+                        retry_options=types.HttpRetryOptions(attempts=1),
+                    ),
                 ),
             )
             return response.text, model
@@ -232,7 +247,34 @@ def test_gemini():
         return jsonify({"status": "error", "message": str(exc)}), 500
 
 
+def warm_up():
+    """Send a tiny request at startup so the first real request is fast.
+
+    The first Gemini call after starting the process is noticeably slower
+    (connection + model warm-up). Doing it now costs nothing and saves a
+    couple of seconds on the user's first question.
+    """
+    if client is None:
+        return
+    try:
+        client.models.generate_content(
+            model=MODEL_CHAIN[0],
+            contents="ok",
+            config=types.GenerateContentConfig(
+                automatic_continuation=False,
+                http_options=types.HttpOptions(
+                    timeout=15000,
+                    retry_options=types.HttpRetryOptions(attempts=1),
+                ),
+            ),
+        )
+        print(f"[warm-up] {MODEL_CHAIN[0]} ready")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warm-up] skipped: {str(exc)[:100]}")
+
+
 if __name__ == "__main__":
+    warm_up()
     # host="0.0.0.0" makes the server reachable from your ESP32 on the local Wi-Fi,
     # not just from this PC. port 5000 is Flask's default.
     app.run(host="0.0.0.0", port=5000, debug=True)

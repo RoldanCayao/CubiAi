@@ -68,7 +68,7 @@ Copy `.env.example` to `.env` and put your real Gemini API key in it:
 
 ```env
 GEMINI_API_KEY=your_key_from_https://aistudio.google.com/apikey
-GEMINI_MODEL=gemini-3.1-flash-lite
+GEMINI_MODEL=gemini-3.5-flash-lite
 ```
 
 ### ESP32
@@ -111,22 +111,23 @@ GEMINI_MODEL=gemini-3.1-flash-lite
    - press the button and speak, **or**
    - say **"Cubi"** clearly; when the LCD shows `Cubi? Yes! / Ask a question`,
      start your question.
-6. **Recording stops automatically** when you stop speaking (about 1.2 s of
-   silence), or immediately if you press the button again, or at the 15-second
+6. **Recording stops automatically** when you stop speaking (about 0.7 s of
+   silence), or immediately if you press the button again, or at the 6-second
    safety limit. You do not need to count seconds or time your speech.
 
 ### About the wake word
 
 The ESP32 cannot recognise speech by itself, so the wake word is checked on the
 the backend. While idle, the sketch watches the microphone loudness; when it
-hears speech it records a clip (until you stop speaking, max 4 s) and sends it
+hears speech it records a clip (until you stop speaking, max 2 s) and sends it
 to `/wake`. Gemini answers YES/NO for "Cubi". If YES, the question recording
-starts automatically and ends when you stop talking.
+starts immediately (no pause).
 
 - There is a **4-second cooldown** between wake checks to save API calls.
 - Tune `WAKE_LEVEL` in the sketch if the watcher triggers on background noise
   (raise it) or misses your voice (lower it).
-- Tune `SILENCE_MS` (default 1200) if recording stops too early or too late.
+- Tune `QUESTION_SILENCE_MS` (default 700) / `WAKE_SILENCE_MS` (default 450) if
+  recording stops too early or too late.
 - The **button always works**, regardless of the wake word — press it to start,
   press it again to stop recording early.
 - The wake feature uses one small Gemini call per detected sound; if you want to
@@ -180,8 +181,10 @@ Errors return `{"status": "error", "message": "..."}` with HTTP 400/500.
   recording, so the sketch works on a plain ESP32 with no PSRAM.
 - **Laptop IP**: `SERVER_IP` is the PC's Wi-Fi address. If the router gives it a
   new address, update the sketch (or reserve the IP in the router's DHCP settings).
-- **Model**: `gemini-3.1-flash-lite` is the default because `gemini-3.8-flash`
-  was often overloaded (503). The backend tries the fallback model automatically.
+- **Model**: `gemini-3.5-flash-lite` is the default (fastest, ~1 s).
+  `gemini-3.1-flash-lite` is the fallback; `gemini-3.8-flash` is often
+  overloaded (503) and is avoided. Each model attempt fails fast (one try,
+  30 s timeout) so a busy model never stalls a request.
 
 ## 9. Troubleshooting
 
