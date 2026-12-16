@@ -84,6 +84,7 @@ const unsigned long SILENCE_MS = 1200;
 // Wake-word listening: continuously watch mic loudness; when speech is
 // heard, record a clip and ask the backend if it was "Cubi".
 const long WAKE_LEVEL = 700;
+const float MIC_GAIN = 4.0f;
 // Don't re-trigger within this time after a check (saves API calls).
 const unsigned long WAKE_COOLDOWN_MS = 4000;
 
@@ -347,6 +348,7 @@ bool writeAll(
 // Reads one chunk of INMP441 samples, converts to 16-bit mono PCM.
 // Returns number of PCM bytes written to pcmOut, and sets peakOut to
 // the loudest sample in this chunk (used by wake detection).
+
 size_t readMicChunk(
     uint8_t *pcmOut,
     size_t maxSamples,
@@ -370,16 +372,20 @@ size_t readMicChunk(
       got / sizeof(int32_t);
 
   for (size_t i = 0; i < gotSamples; i++) {
-    // INMP441 is very sensitive. A plain >>16 clipped on normal speech
-    // (peak 32767 on every recording). >>19 gives a healthy level
-    // (quiet ~50, normal voice ~1000-4000) and the clamp prevents
-    // wrap-around on very loud sounds.
-    long s = ((long)raw[i]) >> 19;
-    if (s > 32767) s = 32767;
-    if (s < -32768) s = -32768;
-    int16_t sample = (int16_t)s;
 
-    uint16_t unsignedSample = (uint16_t)sample;
+    // Convert INMP441 32-bit reading to 16-bit audio
+    long sample = ((long)raw[i]) >> 19;
+
+    // Apply microphone gain
+    sample = (long)(sample * MIC_GAIN);
+
+    // Prevent audio clipping
+    if (sample > 32767) sample = 32767;
+    if (sample < -32768) sample = -32768;
+
+    int16_t pcmSample = (int16_t)sample;
+
+    uint16_t unsignedSample = (uint16_t)pcmSample;
 
     pcmOut[i * 2] =
         (uint8_t)(unsignedSample & 0xFF);
@@ -388,8 +394,12 @@ size_t readMicChunk(
         (uint8_t)((unsignedSample >> 8) & 0xFF);
 
     if (peakOut) {
-      long a = sample < 0 ? -(long)sample : (long)sample;
-      if (a > *peakOut) *peakOut = a;
+      long amplitude =
+          pcmSample < 0 ? -(long)pcmSample : pcmSample;
+
+      if (amplitude > *peakOut) {
+        *peakOut = amplitude;
+      }
     }
   }
 
@@ -769,7 +779,7 @@ bool uploadAudio(
 
   // Wait for backend
   setLeds(false, true, false);
-  lcdShow("Thinking...", "Waiting for AI");
+  lcdShow("Thinking...", "Wait for it!");
 
   Serial.println("Waiting for AI response...");
 

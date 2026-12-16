@@ -23,7 +23,8 @@ load_dotenv()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 # Primary model, then fallbacks if the primary is overloaded (503).
 MODEL_CHAIN = [
-    os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite"),
+    os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
+    "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
 ]
 GEMINI_MODEL = MODEL_CHAIN[0]
